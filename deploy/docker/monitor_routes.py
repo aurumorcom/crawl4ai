@@ -275,13 +275,10 @@ async def restart_browser(req: KillBrowserRequest):
                     with suppress(Exception):
                         await PERMANENT.close()
 
-                # Reinitialize permanent
-                from utils import load_config
+                # Reinitialize permanent using the trusted sidecar config.
+                from utils import load_config, build_sidecar_browser_config
                 config = load_config()
-                await init_permanent(BrowserConfig(
-                    extra_args=config["crawler"]["browser"].get("extra_args", []),
-                    **config["crawler"]["browser"].get("kwargs", {}),
-                ))
+                await init_permanent(build_sidecar_browser_config(config))
 
             logger.info("🔄 Restarted permanent browser")
             return {"success": True, "restarted": "permanent"}

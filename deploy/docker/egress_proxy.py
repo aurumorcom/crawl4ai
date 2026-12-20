@@ -111,12 +111,90 @@ def _drop_connection_header(headers: bytes) -> bytes:
     )
 
 
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def is_remote_cdp_url(cdp_url: str | None) -> bool:
+    """True when cdp_url targets a non-loopback host (e.g. a sidecar container)."""
+    if not cdp_url:
+        return False
+    host = (urlsplit(str(cdp_url).strip()).hostname or "").strip().lower()
+    if not host:
+        return False
+    if host in _LOOPBACK_HOSTS:
+        return False
+    try:
+        return not ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return True
+
+
+def resolve_egress_proxy_hosts(
+    cdp_url: str | None = None,
+    bind_host: str | None = None,
+    advertise_host: str | None = None,
+) -> tuple[str, str | None]:
+    """Return ``(bind_host, advertise_host)`` for PinningProxy.
+
+    Loopback remains the default so single-container and local runs never bind
+    ``0.0.0.0``. When ``cdp_url`` points at a remote sidecar container and no
+    explicit bind/advertise host is set, bind ``0.0.0.0`` and advertise the
+    container hostname (or ``CRAWL4AI_EGRESS_PROXY_ADVERTISE_HOST``).
+    """
+    env_bind = (
+        bind_host if bind_host is not None else os.environ.get("CRAWL4AI_EGRESS_PROXY_BIND_HOST", "")
+    ).strip()
+    env_adv = (
+        advertise_host
+        if advertise_host is not None
+        else os.environ.get("CRAWL4AI_EGRESS_PROXY_ADVERTISE_HOST", "")
+    ).strip()
+
+    if is_remote_cdp_url(cdp_url):
+        resolved_bind = env_bind or "0.0.0.0"
+        if env_adv:
+            resolved_adv: str | None = env_adv
+        elif resolved_bind in {"0.0.0.0", "::"}:
+            import socket
+            resolved_adv = socket.gethostname()
+        else:
+            resolved_adv = resolved_bind
+        return resolved_bind, resolved_adv
+
+    resolved_bind = env_bind or "127.0.0.1"
+    return resolved_bind, (env_adv or None)
+
+
+def _is_trusted_proxy_peer(peer_ip: str) -> bool:
+    """Allow proxy clients only from loopback or private Docker bridge networks."""
+    try:
+        ip = ipaddress.ip_address(peer_ip)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback or ip.is_private
+
+
 class PinningProxy:
     """Async HTTP forward-proxy that connects only to pinned, global IPs."""
 
-    def __init__(self, host: str = "127.0.0.1", port: int = 0):
-        self._host = host
+    def __init__(
+        self,
+        host: str | None = None,
+        port: int = 0,
+        advertise_host: str | None = None,
+    ):
+        self._host = (
+            host if host is not None else os.environ.get("CRAWL4AI_EGRESS_PROXY_BIND_HOST", "").strip()
+        ) or "127.0.0.1"
         self._port = port
+        adv = (
+            advertise_host
+            if advertise_host is not None
+            else os.environ.get("CRAWL4AI_EGRESS_PROXY_ADVERTISE_HOST", "").strip()
+        )
+        self._advertise_host: str | None = adv or None
         self._server: asyncio.AbstractServer | None = None
         self.bound_host: str | None = None
         self.bound_port: int | None = None
@@ -125,13 +203,19 @@ class PinningProxy:
     def url(self) -> str | None:
         if self.bound_port is None:
             return None
-        return f"http://{self.bound_host}:{self.bound_port}"
+        host = self._advertise_host or self.bound_host
+        return f"http://{_bracket(host)}:{self.bound_port}"
 
     async def start(self) -> str:
         self._server = await asyncio.start_server(self._handle, self._host, self._port)
         sock = self._server.sockets[0]
         self.bound_host, self.bound_port = sock.getsockname()[:2]
-        logger.info("egress pinning proxy listening on %s", self.url)
+        logger.info(
+            "egress pinning proxy listening on %s:%s (advertised as %s)",
+            self.bound_host,
+            self.bound_port,
+            self.url,
+        )
         up = upstream_proxy()
         if up is not None:
             logger.info(
@@ -151,6 +235,12 @@ class PinningProxy:
     # ─────────────────────────── connection handling ───────────────────────────
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         try:
+            peername = writer.get_extra_info("peername")
+            if self._host in {"0.0.0.0", "::"} and peername:
+                peer_ip = str(peername[0]).split("%", 1)[0]
+                if not _is_trusted_proxy_peer(peer_ip):
+                    await self._reply(writer, _BLOCKED)
+                    return
             request_line = await asyncio.wait_for(reader.readline(), timeout=30)
             if not request_line:
                 return

@@ -25,7 +25,9 @@ ENV PYTHONFAULTHANDLER=1 \
 ARG PYTHON_VERSION=3.12
 ARG INSTALL_TYPE=default
 ARG ENABLE_GPU=false
+ARG CRAWL4AI_INSTALL_BROWSER=false
 ARG TARGETARCH
+ENV CRAWL4AI_INSTALL_BROWSER=$CRAWL4AI_INSTALL_BROWSER
 
 # Redis version — pinned to a CVE-patched release by default.
 # Override with --build-arg REDIS_VERSION="" for latest, or
@@ -40,12 +42,25 @@ LABEL version="1.0"
 RUN apt-get update && apt-get install -y --no-install-recommends curl gnupg \
     && rm -rf /var/lib/apt/lists/*
 
-# Add official Redis repository for security-patched versions
-RUN curl -fsSL https://packages.redis.io/gpg | gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg \
-    && echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb bookworm main" \
-    > /etc/apt/sources.list.d/redis.list
+# Add official Redis repository for security-patched versions when reachable;
+# otherwise fall back to Debian bookworm's redis packages.
+RUN if curl -fsSL https://packages.redis.io/gpg | gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg; then \
+        echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb bookworm main" \
+        > /etc/apt/sources.list.d/redis.list; \
+    else \
+        echo "Warning: packages.redis.io unavailable, falling back to Debian bookworm Redis"; \
+        rm -f /usr/share/keyrings/redis-archive-keyring.gpg /etc/apt/sources.list.d/redis.list; \
+    fi
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && \
+    if [ -f /etc/apt/sources.list.d/redis.list ]; then \
+        REDIS_TOOLS_PKG="redis-tools${REDIS_VERSION:+=$REDIS_VERSION}"; \
+        REDIS_SERVER_PKG="redis-server${REDIS_VERSION:+=$REDIS_VERSION}"; \
+    else \
+        REDIS_TOOLS_PKG="redis-tools"; \
+        REDIS_SERVER_PKG="redis-server"; \
+    fi && \
+    apt-get install -y --no-install-recommends \
     build-essential \
     curl \
     wget \
@@ -55,36 +70,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
     python3-dev \
     libjpeg-dev \
-    redis-tools${REDIS_VERSION:+=$REDIS_VERSION} \
-    redis-server${REDIS_VERSION:+=$REDIS_VERSION} \
+    "$REDIS_TOOLS_PKG" \
+    "$REDIS_SERVER_PKG" \
     supervisor \
-    && apt-get clean \ 
+    && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libglib2.0-0 \
-    libnss3 \
-    libnspr4 \
-    libatk1.0-0 \
-    libatk-bridge2.0-0 \
-    libcups2 \
-    libdrm2 \
-    libdbus-1-3 \
-    libxcb1 \
-    libxkbcommon0 \
-    libx11-6 \
-    libxcomposite1 \
-    libxdamage1 \
-    libxext6 \
-    libxfixes3 \
-    libxrandr2 \
-    libgbm1 \
-    libpango-1.0-0 \
-    libcairo2 \
-    libasound2 \
-    libatspi2.0-0 \
-    && apt-get clean \ 
-    && rm -rf /var/lib/apt/lists/*
+RUN if [ "$CRAWL4AI_INSTALL_BROWSER" = "true" ]; then \
+    apt-get update && apt-get install -y --no-install-recommends \
+    libglib2.0-0 libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 \
+    libcups2 libdrm2 libdbus-1-3 libxcb1 libxkbcommon0 libx11-6 \
+    libxcomposite1 libxdamage1 libxext6 libxfixes3 libxrandr2 libgbm1 \
+    libpango-1.0-0 libcairo2 libasound2 libatspi2.0-0 \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*; \
+else \
+    echo "Building browser-free Crawl4AI API image"; \
+fi
 
 RUN apt-get update && apt-get dist-upgrade -y \
     && rm -rf /var/lib/apt/lists/*
@@ -173,17 +175,18 @@ RUN pip install --no-cache-dir --upgrade pip && \
     python -c "import crawl4ai; print('✅ crawl4ai is ready to rock!')" && \
     python -c "from playwright.sync_api import sync_playwright; print('✅ Playwright is feeling dramatic!')"
 
-RUN crawl4ai-setup
-
-RUN playwright install --with-deps
-
-RUN mkdir -p /home/appuser/.cache/ms-playwright \
-    && cp -r /root/.cache/ms-playwright/chromium-* \
+RUN if [ "$CRAWL4AI_INSTALL_BROWSER" = "true" ]; then \
+    crawl4ai-setup && \
+    playwright install --with-deps && \
+    mkdir -p /home/appuser/.cache/ms-playwright && \
+    cp -r /root/.cache/ms-playwright/chromium-* \
         /root/.cache/ms-playwright/chromium_headless_shell-* \
-        /home/appuser/.cache/ms-playwright/ \
-    && chown -R appuser:appuser /home/appuser/.cache/ms-playwright
-
-RUN crawl4ai-doctor
+        /home/appuser/.cache/ms-playwright/ && \
+    chown -R appuser:appuser /home/appuser/.cache/ms-playwright && \
+    crawl4ai-doctor; \
+else \
+    echo "Skipping local browser installation; use a CDP browser sidecar"; \
+fi
 
 # Ensure all cache directories belong to appuser
 # This fixes permission issues with .cache/url_seeder and other runtime cache dirs
@@ -196,9 +199,8 @@ COPY deploy/docker/* ${APP_HOME}/
 # copy the playground + any future static assets
 COPY deploy/docker/static ${APP_HOME}/static
 
-# /app is root-owned and read-only to the runtime user: a write bug can no
-# longer plant a persistent self-RCE in the application directory.
-RUN chown -R root:root ${APP_HOME} && chmod -R a-w ${APP_HOME}
+# Strip CRLF from shell scripts if built from a Windows checkout, then lock /app.
+RUN sed -i 's/\r$//' ${APP_HOME}/*.sh && chown -R root:root ${APP_HOME} && chmod -R a-w ${APP_HOME}
 
 # give permissions to redis persistence dirs if used
 RUN mkdir -p /var/lib/redis /var/log/redis && chown -R appuser:appuser /var/lib/redis /var/log/redis

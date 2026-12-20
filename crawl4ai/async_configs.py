@@ -212,7 +212,7 @@ UNTRUSTED_DEEP_CRAWL_TYPES = {
 UNTRUSTED_FORBIDDEN_FIELDS = {
     "BrowserConfig": {
         "proxy", "proxy_config", "extra_args", "user_data_dir", "channel",
-        "chrome_channel", "cdp_url", "debugging_port", "host", "storage_state",
+        "chrome_channel", "cdp_url", "browser_backend", "debugging_port", "host", "storage_state",
         "cookies", "headers", "init_scripts", "browser_context_id", "target_id",
     },
     "CrawlerRunConfig": {
@@ -1002,6 +1002,8 @@ class BrowserConfig:
                             Default: "chromium".
         headless (bool): Whether to run the browser in headless mode (no visible GUI).
                          Default: True.
+        browser_backend (str): Trusted browser implementation metadata ("chromium" or
+                               "lightpanda") used for external CDP sidecars. Default: "chromium".
         browser_mode (str): Determines how the browser should be initialized:
                            "builtin" - use the builtin CDP browser running in background
                            "dedicated" - create a new dedicated browser instance each time
@@ -1105,6 +1107,7 @@ class BrowserConfig:
         self,
         browser_type: str = "chromium",
         headless: bool = True,
+        browser_backend: str = "chromium",
         browser_mode: str = "dedicated",
         use_managed_browser: bool = False,
         cdp_url: str = None,
@@ -1156,6 +1159,7 @@ class BrowserConfig:
         
         self.browser_type = browser_type
         self.headless = headless
+        self.browser_backend = browser_backend
         self.browser_mode = browser_mode
         self.use_managed_browser = use_managed_browser
         self.cdp_url = cdp_url
@@ -1278,6 +1282,7 @@ class BrowserConfig:
         result = {
             "browser_type": self.browser_type,
             "headless": self.headless,
+            "browser_backend": self.browser_backend,
             "browser_mode": self.browser_mode,
             "use_managed_browser": self.use_managed_browser,
             "cdp_url": self.cdp_url,

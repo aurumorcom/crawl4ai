@@ -1246,12 +1246,17 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 except Exception:
                     pass
 
-                # Close the page unless it's the last one in a headless/managed browser
+                # Close the page unless it's the last one in a headless/managed browser.
+                # For Lightpanda CDP sidecars, always close ephemeral pages so targets are
+                # never leaked or left in an unexpected state between requests.
                 try:
-                    all_contexts = page.context.browser.contexts
-                    total_pages = sum(len(context.pages) for context in all_contexts)
-                    if not (total_pages <= 1 and (self.browser_config.use_managed_browser or self.browser_config.headless)):
+                    if getattr(self.browser_config, "browser_backend", "chromium") == "lightpanda":
                         await page.close()
+                    else:
+                        all_contexts = page.context.browser.contexts
+                        total_pages = sum(len(context.pages) for context in all_contexts)
+                        if not (total_pages <= 1 and (self.browser_config.use_managed_browser or self.browser_config.headless)):
+                            await page.close()
                 except Exception:
                     pass
 

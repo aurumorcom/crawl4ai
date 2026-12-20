@@ -109,10 +109,119 @@ def _deep_merge(base: dict, override: dict) -> dict:
     return merged
 
 
+def resolve_browser_settings(config: Dict) -> Dict:
+    """Resolve the trusted external browser sidecar settings.
+
+    ``CRAWL4AI_BROWSER`` is the public selector. The older
+    ``CRAWL4AI_BROWSER_BACKEND`` name remains a deprecated compatibility alias.
+    Request payloads never reach this function; these values are operator-owned.
+    """
+    browser_config = config.get("crawler", {}).get("browser", {})
+    configured_backend = browser_config.get("backend", "chromium")
+    legacy_backend = os.environ.get("CRAWL4AI_BROWSER_BACKEND")
+    backend = os.environ.get("CRAWL4AI_BROWSER") or legacy_backend or configured_backend
+    if legacy_backend and not os.environ.get("CRAWL4AI_BROWSER"):
+        logging.warning(
+            "CRAWL4AI_BROWSER_BACKEND is deprecated; use CRAWL4AI_BROWSER instead"
+        )
+
+    backend = str(backend).strip().lower()
+    if backend not in {"chromium", "lightpanda"}:
+        raise ValueError(
+            f"Unsupported CRAWL4AI_BROWSER={backend!r}; expected 'chromium' or 'lightpanda'"
+        )
+
+    cdp_url = os.environ.get(
+        "CRAWL4AI_BROWSER_CDP_URL",
+        browser_config.get("cdp_url", ""),
+    )
+    cdp_url = str(cdp_url).strip()
+    if not cdp_url:
+        raise ValueError(
+            "CRAWL4AI_BROWSER_CDP_URL is required for the browser sidecar backend"
+        )
+    if not cdp_url.startswith(("ws://", "wss://", "http://", "https://")):
+        raise ValueError(
+            "CRAWL4AI_BROWSER_CDP_URL must use ws://, wss://, http://, or https://"
+        )
+
+    timeout_raw = os.environ.get(
+        "CRAWL4AI_BROWSER_CONNECT_TIMEOUT",
+        browser_config.get("connect_timeout", 30),
+    )
+    try:
+        connect_timeout = float(timeout_raw)
+    except (TypeError, ValueError):
+        raise ValueError("CRAWL4AI_BROWSER_CONNECT_TIMEOUT must be a positive number")
+    if connect_timeout <= 0:
+        raise ValueError("CRAWL4AI_BROWSER_CONNECT_TIMEOUT must be a positive number")
+
+    reconnect = os.environ.get(
+        "CRAWL4AI_BROWSER_RECONNECT",
+        str(browser_config.get("reconnect", True)),
+    ).strip().lower()
+    if reconnect not in {"true", "false", "1", "0", "yes", "no"}:
+        raise ValueError("CRAWL4AI_BROWSER_RECONNECT must be a boolean")
+
+    return {
+        "backend": backend,
+        "cdp_url": cdp_url,
+        "connect_timeout": connect_timeout,
+        "reconnect": reconnect in {"true", "1", "yes"},
+    }
+
+
+def build_sidecar_browser_config(config: Dict, requested=None):
+    """Build a trusted external-browser config with safe request overrides.
+
+    ``requested`` may be a parsed BrowserConfig or a raw request parameter dict.
+    Only presentation knobs are copied. Backend routing, CDP URL, browser mode,
+    proxy, and launch flags always come from operator-owned configuration.
+    """
+    from crawl4ai import BrowserConfig
+
+    settings = resolve_browser_settings(config)
+    browser_kwargs = dict(config.get("crawler", {}).get("browser", {}).get("kwargs", {}))
+    browser_kwargs.update(
+        browser_backend=settings["backend"],
+        cdp_url=settings["cdp_url"],
+        browser_mode="custom",
+        use_managed_browser=True,
+        cdp_cleanup_on_close=True,
+    )
+    result = BrowserConfig(
+        extra_args=[],
+        **browser_kwargs,
+    )
+
+    if isinstance(requested, dict):
+        raw_params = requested
+        if isinstance(raw_params.get("params"), dict):
+            raw_params = raw_params["params"]
+    elif requested is not None and hasattr(requested, "to_dict"):
+        raw_params = requested.to_dict()
+    else:
+        raw_params = {}
+    safe_fields = {
+        "browser_type", "headless", "viewport_width", "viewport_height", "viewport",
+        "device_scale_factor", "accept_downloads", "java_script_enabled", "text_mode",
+        "light_mode", "avoid_ads", "avoid_css", "user_agent", "user_agent_mode",
+        "user_agent_generator_config", "verbose", "memory_saving_mode",
+        "max_pages_before_recycle", "enable_stealth",
+    }
+    for field in safe_fields:
+        if field in raw_params and hasattr(result, field):
+            setattr(result, field, getattr(requested, field, raw_params[field]))
+
+    from egress_broker import enforce_egress
+    enforce_egress(result)
+    return result
+
+
 def load_config() -> Dict:
     """Load and return application configuration with environment variable overrides."""
     config_path = Path(__file__).parent / "config.yml"
-    with open(config_path, "r") as config_file:
+    with open(config_path, "r", encoding="utf-8") as config_file:
         user_config = yaml.safe_load(config_file) or {}
 
     # Deep-merge user config on top of defaults so missing keys get safe values

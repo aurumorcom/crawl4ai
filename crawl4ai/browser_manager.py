@@ -1569,7 +1569,14 @@ class BrowserManager:
         return None
 
     async def _apply_stealth_to_page(self, page):
-        """Apply stealth to a page if stealth mode is enabled"""
+        """Apply Chromium stealth only when the selected backend supports it."""
+        if self.config.browser_backend == "lightpanda":
+            if self.config.enable_stealth and self.logger:
+                self.logger.warning(
+                    "Stealth scripts are not applied to the Lightpanda backend",
+                    tag="STEALTH",
+                )
+            return
         if self._stealth_adapter:
             try:
                 await self._stealth_adapter.apply_stealth(page)
@@ -1732,11 +1739,11 @@ class BrowserManager:
                         # Mark pre-existing target as in use
                         self._mark_page_in_use(page)
                 else:
-                    # For CDP connections (external browser), multiple Playwright connections
-                    # create separate browser/context objects. Page reuse across connections
-                    # isn't reliable because each connection sees different page objects.
-                    # Always create new pages for CDP to avoid cross-connection race conditions.
-                    if self.config.cdp_url and not self.config.use_managed_browser:
+                    # External CDP backends, especially Lightpanda, may expose a
+                    # STARTUP placeholder page that has no real target. Always
+                    # create a fresh page for sidecars so Playwright issues
+                    # Target.createTarget instead of navigating that placeholder.
+                    if self.config.cdp_url:
                         async with self._page_lock:
                             page = await context.new_page()
                             self._mark_page_in_use(page)

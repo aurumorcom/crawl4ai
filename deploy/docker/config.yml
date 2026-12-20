@@ -93,26 +93,19 @@ crawler:
     # browsers and so never fires on a busy server. 0 disables. See #2231.
     max_pages_before_recycle: 200
   browser:
+    # The API image is browser-free. Select a CDP sidecar with CRAWL4AI_BROWSER
+    # and override the endpoint with CRAWL4AI_BROWSER_CDP_URL.
+    backend: "chromium"
+    cdp_url: "ws://127.0.0.1:9222"
+    connect_timeout: 30
+    reconnect: true
     kwargs:
       headless: true
-      text_mode: true
-    extra_args:
-      # - "--single-process"
-      # SECURITY: --no-sandbox disables the Chromium renderer sandbox (a renderer
-      # exploit can then reach the container). It is required only because the
-      # container runs as non-root without a usable sandbox. To remove it, run
-      # the container with an unprivileged user namespace
-      # (host: unprivileged_userns_clone=1) OR a verified seccomp profile
-      # (compose: security_opt: seccomp=...), then delete this flag and confirm
-      # Chromium still starts. Tracked as a build-gated hardening item.
-      - "--no-sandbox"
-      - "--disable-dev-shm-usage"
-      - "--disable-gpu"
-      - "--disable-software-rasterizer"
-      # --disable-web-security removed for security (enables cross-origin access)
-      # --allow-insecure-localhost / --ignore-certificate-errors removed: they
-      # disabled TLS verification for every crawl (MITM / SSRF-to-internal-TLS).
-      # Set CRAWL4AI_ALLOW_INSECURE_TLS=true only for trusted internal testing.
+      text_mode: false
+      browser_mode: "custom"
+      use_managed_browser: true
+      cdp_cleanup_on_close: true
+    extra_args: []
 
 # Logging Configuration
 logging:

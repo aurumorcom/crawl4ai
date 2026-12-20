@@ -1,0 +1,109 @@
+# Sidecar-based production deployment for Crawl4AI (browser-free API + CDP browser sidecar).
+# Usage:
+#   docker compose -f docker-compose.sidecar.yml --profile cloakbrowser up -d
+#   docker compose -f docker-compose.sidecar.yml --profile lightpanda up -d
+#   docker compose -f docker-compose.sidecar.yml --profile chromium up -d
+
+services:
+  crawl4ai:
+    image: ${CRAWL4AI_IMAGE:-ghcr.io/aurumorcom/crawl4ai:latest}
+    ports:
+      - "${CRAWL4AI_PORT:-11235}:11235"
+    env_file:
+      - path: .env
+        required: false
+      - path: .llm.env
+        required: false
+    environment:
+      CRAWL4AI_API_TOKEN: ${CRAWL4AI_API_TOKEN:?Set CRAWL4AI_API_TOKEN in environment or .env}
+      CRAWL4AI_BROWSER: ${CRAWL4AI_BROWSER:-chromium}
+      CRAWL4AI_BROWSER_CDP_URL: ${CRAWL4AI_BROWSER_CDP_URL:-http://cloakbrowser:9222}
+      CRAWL4AI_BROWSER_CONNECT_TIMEOUT: ${CRAWL4AI_BROWSER_CONNECT_TIMEOUT:-30}
+      CRAWL4AI_BROWSER_RECONNECT: ${CRAWL4AI_BROWSER_RECONNECT:-true}
+      CRAWL4AI_EGRESS_PROXY_BIND_HOST: ${CRAWL4AI_EGRESS_PROXY_BIND_HOST:-0.0.0.0}
+      CRAWL4AI_EGRESS_PROXY_ADVERTISE_HOST: ${CRAWL4AI_EGRESS_PROXY_ADVERTISE_HOST:-crawl4ai}
+      CRAWL4AI_SIDECAR_DIRECT_EGRESS: ${CRAWL4AI_SIDECAR_DIRECT_EGRESS:-false}
+      CRAWL4AI_ALLOW_DEEP_CRAWL: ${CRAWL4AI_ALLOW_DEEP_CRAWL:-false}
+    shm_size: "256mb"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/lib/redis:uid=999,gid=999,mode=0700
+      - /var/lib/crawl4ai/outputs:uid=999,gid=999,mode=0700
+      - /home/appuser/.crawl4ai:uid=999,gid=999,mode=0700
+      - /home/appuser/.cache/url_seeder:uid=999,gid=999,mode=0700
+      - /home/appuser/.gunicorn:uid=999,gid=999,mode=0700
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+          pids: 512
+        reservations:
+          memory: 1G
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:11235/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    user: "appuser"
+    networks:
+      - crawl4ai-net
+      - browser-net
+
+  cloakbrowser:
+    profiles: ["cloakbrowser"]
+    image: ${CLOAKBROWSER_IMAGE:-cloakhq/cloakbrowser:latest}
+    command: ["cloakserve"]
+    environment:
+      CLOAKBROWSER_LICENSE_KEY: ${CLOAKBROWSER_LICENSE_KEY:-}
+    shm_size: "1gb"
+    expose:
+      - "9222"
+    restart: unless-stopped
+    networks:
+      - browser-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9222/json/version"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  lightpanda:
+    profiles: ["lightpanda"]
+    image: ${LIGHTPANDA_IMAGE:-lightpanda/browser:latest}
+    command:
+      - /bin/lightpanda
+      - serve
+      - --host
+      - 0.0.0.0
+      - --port
+      - "9222"
+      - --advertise-host
+      - lightpanda
+    expose:
+      - "9222"
+    restart: unless-stopped
+    networks:
+      - browser-net
+
+  chromium:
+    profiles: ["chromium"]
+    image: ${CHROMIUM_IMAGE:-crawl4ai-chromium-sidecar:local}
+    shm_size: "1gb"
+    expose:
+      - "9222"
+    restart: unless-stopped
+    networks:
+      - browser-net
+
+networks:
+  crawl4ai-net:
+  browser-net:
+    internal: true

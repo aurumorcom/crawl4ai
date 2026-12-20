@@ -151,15 +151,10 @@ async def handle_llm_qa(
         if last_q_index != -1:
             url = url[:last_q_index]
 
-        # Get markdown content (use default config)
-        from utils import load_config
+        # Get markdown content (use the trusted sidecar config)
+        from utils import load_config, build_sidecar_browser_config
         cfg = load_config()
-        browser_cfg = BrowserConfig(
-            extra_args=cfg["crawler"]["browser"].get("extra_args", []),
-            **cfg["crawler"]["browser"].get("kwargs", {}),
-        )
-        from egress_broker import enforce_egress
-        enforce_egress(browser_cfg)
+        browser_cfg = build_sidecar_browser_config(cfg)
         crawler = await get_crawler(browser_cfg)
         result = await crawler.arun(url)
         _raise_for_crawl_failure(result)
@@ -260,14 +255,9 @@ async def process_llm_extraction(
         # TOCTOU seed-only guard) and pin egress so the background fetch cannot
         # be rebound/redirected to an internal target.
         validate_url_destination(url)
-        from utils import load_config as _load_config
+        from utils import load_config as _load_config, build_sidecar_browser_config
         _wcfg = _load_config()
-        worker_browser_cfg = BrowserConfig(
-            extra_args=_wcfg["crawler"]["browser"].get("extra_args", []),
-            **_wcfg["crawler"]["browser"].get("kwargs", {}),
-        )
-        from egress_broker import enforce_egress
-        enforce_egress(worker_browser_cfg)
+        worker_browser_cfg = build_sidecar_browser_config(_wcfg)
         async with AsyncWebCrawler(config=worker_browser_cfg) as crawler:
             result = await crawler.arun(
                 url=url,
@@ -384,14 +374,9 @@ async def handle_markdown_request(
         cache_mode = CacheMode.ENABLED if cache == "1" else CacheMode.WRITE_ONLY
 
         from crawler_pool import get_crawler, release_crawler
-        from utils import load_config as _load_config
+        from utils import load_config as _load_config, build_sidecar_browser_config
         _cfg = _load_config()
-        browser_cfg = BrowserConfig(
-            extra_args=_cfg["crawler"]["browser"].get("extra_args", []),
-            **_cfg["crawler"]["browser"].get("kwargs", {}),
-        )
-        from egress_broker import enforce_egress
-        enforce_egress(browser_cfg)
+        browser_cfg = build_sidecar_browser_config(_cfg)
         crawler = await get_crawler(browser_cfg)
         result = await crawler.arun(
             url=decoded_url,
@@ -771,10 +756,12 @@ async def handle_crawl_request(
 
     try:
         urls, refused = _normalize_and_validate_seeds(urls)
-        browser_config = BrowserConfig.load(browser_config, provenance=Provenance.UNTRUSTED)
+        requested_browser_config = BrowserConfig.load(
+            browser_config, provenance=Provenance.UNTRUSTED
+        )
+        from utils import build_sidecar_browser_config
+        browser_config = build_sidecar_browser_config(config, requested_browser_config)
         crawler_config = CrawlerRunConfig.load(crawler_config, provenance=Provenance.UNTRUSTED)
-        from egress_broker import enforce_egress
-        enforce_egress(browser_config)
         from governor import clamp_deep_crawl, deep_crawl_limits
         clamp_deep_crawl(crawler_config, **deep_crawl_limits(config))
         if crawler_config.deep_crawl_strategy is not None and len(urls) + len(refused) != 1:
@@ -1008,14 +995,13 @@ async def handle_stream_crawl_request(
         # mirroring handle_crawl_request. The streaming path previously skipped
         # this, leaving /crawl/stream (and /crawl with stream=true) unguarded.
         urls, refused = _normalize_and_validate_seeds(urls)
-        browser_config = BrowserConfig.load(
+        requested_browser_config = BrowserConfig.load(
             browser_config, provenance=Provenance.UNTRUSTED
         )
+        from utils import build_sidecar_browser_config
+        browser_config = build_sidecar_browser_config(config, requested_browser_config)
         # browser_config.verbose = True # Set to False or remove for production stress testing
         browser_config.verbose = False
-        from egress_broker import enforce_egress
-
-        enforce_egress(browser_config)
         crawler_config = CrawlerRunConfig.load(
             crawler_config, provenance=Provenance.UNTRUSTED
         )
