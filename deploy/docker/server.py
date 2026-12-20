@@ -41,7 +41,7 @@ from schemas import (
 
 from utils import (
     FilterType, load_config, setup_logging, verify_email_domain,
-    validate_webhook_url, validate_url_destination,
+    validate_webhook_url, validate_url_destination, resolve_browser_settings,
 )
 import os
 import sys
@@ -126,16 +126,24 @@ def _browser_extra_args() -> list:
 
 
 def get_default_browser_config() -> BrowserConfig:
-    """Get default BrowserConfig from config.yml.
+    """Build the trusted browser-sidecar configuration.
 
-    Egress hardening (TLS-verify on, pinning proxy so Chromium never resolves
-    the target itself) is applied here so every endpoint that fetches through
-    the default config (/html, /screenshot, /pdf, /execute_js) gets the same
-    DNS-rebinding / redirect-to-internal protection as /crawl, rather than
-    relying on each handler to remember it."""
+    The browser process is operator-owned and external to the API process. All
+    endpoints use this factory so an empty/untrusted request configuration can
+    never cause a local browser launch or select an arbitrary CDP endpoint.
+    """
+    settings = resolve_browser_settings(config)
+    browser_kwargs = dict(config["crawler"]["browser"].get("kwargs", {}))
+    browser_kwargs.update(
+        browser_backend=settings["backend"],
+        cdp_url=settings["cdp_url"],
+        browser_mode="custom",
+        use_managed_browser=True,
+        cdp_cleanup_on_close=True,
+    )
     bc = BrowserConfig(
         extra_args=_browser_extra_args(),
-        **config["crawler"]["browser"].get("kwargs", {}),
+        **browser_kwargs,
     )
     from egress_broker import enforce_egress
     enforce_egress(bc)
@@ -209,19 +217,44 @@ async def lifespan(_: FastAPI):
     init_store()
     app.state.artifact_janitor = asyncio.create_task(_artifact_janitor())
 
-    # Start the localhost pinning forward-proxy and route the browser through it.
-    from egress_proxy import PinningProxy
+    # Start the pinning forward-proxy and route the browser through it.
+    # For remote CDP sidecars on a Docker network, bind 0.0.0.0 and advertise
+    # a reachable hostname unless explicitly overridden.
+    from egress_proxy import PinningProxy, resolve_egress_proxy_hosts
     from egress_broker import set_egress_proxy
-    app.state.egress_proxy = PinningProxy()
+    from utils import resolve_browser_settings
+
+    _sidecar_cdp_url = None
+    try:
+        _sidecar_cdp_url = resolve_browser_settings(config).get("cdp_url")
+    except Exception:
+        pass
+
+    _proxy_bind_host, _proxy_adv_host = resolve_egress_proxy_hosts(_sidecar_cdp_url)
+    app.state.egress_proxy = PinningProxy(
+        host=_proxy_bind_host,
+        advertise_host=_proxy_adv_host,
+    )
     _proxy_url = await app.state.egress_proxy.start()
-    set_egress_proxy(_proxy_url)
+
+    if os.environ.get("CRAWL4AI_SIDECAR_DIRECT_EGRESS", "false").lower() == "true":
+        logger.warning(
+            "CRAWL4AI_SIDECAR_DIRECT_EGRESS=true: browser sidecar will not route through PinningProxy"
+        )
+        set_egress_proxy(None)
+    else:
+        set_egress_proxy(_proxy_url)
 
     # Chromium is only one of the clients that fetch a caller-chosen URL. The
     # library's own HTTP clients -- the URL seeder (link previews, sitemaps) and
     # RobotsParser -- take a proxy kwarg, so point them at the same pinning
     # proxy or those paths stay unguarded SSRF holes.
     from crawl4ai.egress_policy import set_egress_proxy as set_library_egress_proxy
-    set_library_egress_proxy(_proxy_url)
+    set_library_egress_proxy(
+        f"http://127.0.0.1:{app.state.egress_proxy.bound_port}"
+        if app.state.egress_proxy.bound_port is not None
+        else _proxy_url
+    )
 
     # PDFContentScrapingStrategy fetches with requests, which has no proxy hook
     # we can rely on here, so it gets the same destination policy by injection.
@@ -881,11 +914,8 @@ async def execute_js(
     if not EXECUTE_JS_ENABLED:
         raise HTTPException(403, "execute_js endpoint is disabled. Set CRAWL4AI_EXECUTE_JS_ENABLED=true to enable.")
     validate_url_scheme(body.url)
-    # Block SSRF: reject internal/private IPs
-    try:
-        validate_webhook_url(body.url)  # reuse SSRF blocklist
-    except ValueError as e:
-        raise HTTPException(400, str(e))
+    # Block SSRF: reject internal/private IPs (respects CRAWL4AI_ALLOW_INTERNAL_URLS)
+    validate_url_destination(body.url)
     crawler = None
     try:
         cfg = CrawlerRunConfig(js_code=body.scripts)
@@ -893,7 +923,7 @@ async def execute_js(
         results = await crawler.arun(url=body.url, config=cfg)
         if not results[0].success:
             raise HTTPException(500, detail=results[0].error_message or "Crawl failed")
-        data = results[0].model_dump()
+        data = results[0].model_dump(mode="json")
         return JSONResponse(data)
     except Exception as e:
         raise HTTPException(500, detail=str(e))

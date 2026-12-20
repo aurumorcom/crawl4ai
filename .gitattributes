@@ -10,3 +10,6 @@ docs/md_v2/* linguist-documentation
 
 # Exclude HTML from language statistics
 *.html linguist-detectable=false
+
+# Ensure shell scripts always use LF so Linux container entrypoints work on Windows checkouts
+*.sh text eol=lf

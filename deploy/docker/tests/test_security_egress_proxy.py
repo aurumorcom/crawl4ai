@@ -287,6 +287,19 @@ def test_upstream_proxy_env_parsing(monkeypatch):
     assert egress_proxy._use_upstream(pin) is None
 
 
+    async def test_proxy_advertise_host_and_trusted_peer(self, monkeypatch):
+        proxy = PinningProxy(host="0.0.0.0", advertise_host="crawl4ai")
+        url = await proxy.start()
+        try:
+            assert proxy.bound_host == "0.0.0.0"
+            assert url == f"http://crawl4ai:{proxy.bound_port}"
+            assert egress_proxy._is_trusted_proxy_peer("127.0.0.1") is True
+            assert egress_proxy._is_trusted_proxy_peer("172.18.0.2") is True
+            assert egress_proxy._is_trusted_proxy_peer("8.8.8.8") is False
+        finally:
+            await proxy.stop()
+
+
 class TestEnforceEgressWiring:
     def test_enforce_egress_sets_proxy(self, monkeypatch):
         import egress_broker
